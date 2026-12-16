@@ -2,24 +2,19 @@ local ltask = require "ltask"
 local socket = require "bee.socket"
 local async = require "bee.async"
 
-local asfd = async.create(512)
+local asfd = assert(async.create(512))
 
 local SUCCESS <const> = async.SUCCESS
+local OP_READ <const> = async.OP_READ
+local OP_WRITE <const> = async.OP_WRITE
+local OP_ACCEPT <const> = async.OP_ACCEPT
+local OP_CONNECT <const> = async.OP_CONNECT
 
-local kReadBufSize <const> = 64 * 1024  -- 上限 64KB，不预分配，循环 recv 直到 EAGAIN
-local kReadPipeline <const> = 1          -- C++ 层已循环 recv，无需多个 in-flight
+local kRbSize <const> = 64 * 1024
+local kWbSize <const> = 64 * 1024
 
 local status = {}
 local handle = {}
-
-local next_reqid = 1
-local function alloc_reqid()
-    local id = next_reqid
-    next_reqid = id + 1
-    return id
-end
-
-local pending = {}
 
 local function create_handle(fd)
     local h = handle[fd]
@@ -43,11 +38,21 @@ local function close_stream(s)
             s.wait_read[i] = nil
         end
     end
-    if s.wait_write then
-        for i, token in ipairs(s.wait_write) do
-            ltask.interrupt(token, "Write close.")
-            s.wait_write[i] = nil
+    if s.wait_readline then
+        for i, token in ipairs(s.wait_readline) do
+            ltask.wakeup(token)
+            s.wait_readline[i] = nil
         end
+    end
+    if s.wb then
+        if s.wait_write then
+            for _, token in ipairs(s.wait_write) do
+                ltask.wakeup(token)
+            end
+            s.wait_write = {}
+        end
+        s.wb:close()
+        s.wb = nil
     end
     if s.wait_close then
         for _, token in ipairs(s.wait_close) do
@@ -55,48 +60,49 @@ local function close_stream(s)
         end
         s.wait_close = nil
     end
+    asfd:cancel(s.fd)
     s.fd:close()
 end
 
 local function stream_submit_read(s)
-    if s.closed then
+    if s.closed or s.rb_in_flight then
         return
     end
-    while s.read_in_flight < kReadPipeline do
-        if #s.readbuf >= kReadBufSize * kReadPipeline then
-            break  -- 背压：缓冲已满，停止补充
-        end
-        local reqid = alloc_reqid()
-        s.read_in_flight = s.read_in_flight + 1
-        pending[reqid] = { type = "read", s = s }
-        asfd:submit_read(s.fd, kReadBufSize, reqid)
+    if asfd:submit_read(s.rb, s.fd, s) then
+        s.rb_in_flight = true
     end
 end
 
-local function stream_on_read(s, data)
-    s.read_in_flight = s.read_in_flight - 1
-    if data == nil then
+local function stream_on_read(s, bytes)
+    s.rb_in_flight = false
+    if not bytes or bytes == 0 then
         close_stream(s)
         return
     end
-    s.readbuf = s.readbuf .. data
-    while s.wait_read and #s.wait_read > 0 do
-        local token = s.wait_read[1]
-        if not token then
-            break
-        end
-        local n = token[1]
-        if n == nil then
-            ltask.wakeup(token, s.readbuf)
-            s.readbuf = ""
-            table.remove(s.wait_read, 1)
-        else
-            if n > #s.readbuf then
+    if s.wait_read then
+        local i = 1
+        while i <= #s.wait_read do
+            local token = s.wait_read[i]
+            local n = token[1]
+            local data = s.rb:read(n)
+            if not data then
                 break
             end
-            ltask.wakeup(token, s.readbuf:sub(1, n))
-            s.readbuf = s.readbuf:sub(n + 1)
-            table.remove(s.wait_read, 1)
+            table.remove(s.wait_read, i)
+            ltask.wakeup(token, data)
+        end
+    end
+    if s.wait_readline then
+        local i = 1
+        while i <= #s.wait_readline do
+            local token = s.wait_readline[i]
+            local sep = token[1]
+            local line = s.rb:readline(sep)
+            if not line then
+                break
+            end
+            table.remove(s.wait_readline, i)
+            ltask.wakeup(token, line)
         end
     end
     if not s.closed then
@@ -105,62 +111,71 @@ local function stream_on_read(s, data)
 end
 
 local function stream_submit_write(s)
-    local token = s.wait_write[1]
-    if not token then return end
-    local data = token[1]
-    local reqid = alloc_reqid()
-    pending[reqid] = { type = "write", s = s }
-    asfd:submit_write(s.fd, data, reqid)
+    if s.closed or not s.wb or s.wb_in_flight then
+        return
+    end
+    if s.wb:buffered() == 0 then
+        return
+    end
+    if not asfd:submit_write(s.wb, s.fd, s) then
+        close_stream(s)
+        return
+    end
+    s.wb_in_flight = true
 end
 
-local function stream_on_write(s, bytes)
-    if not s.wait_write or #s.wait_write == 0 then return end
-    local token = s.wait_write[1]
-    local data = token[1]
-    if bytes < #data then
-        -- 部分写：更新剩余数据，重新提交
-        token[1] = data:sub(bytes + 1)
+local function stream_on_write(s)
+    s.wb_in_flight = false
+    local ww = s.wait_write
+    s.wait_write = {}
+    for _, token in ipairs(ww) do
+        ltask.wakeup(token)
+    end
+    if s.wb and s.wb:buffered() > 0 then
         stream_submit_write(s)
-    else
-        -- 全部写完：唤醒等待者
-        table.remove(s.wait_write, 1)
-        ltask.wakeup(token, #data)
-        if #s.wait_write == 0 and s.wait_close then
-            close_stream(s)
-        elseif #s.wait_write > 0 then
-            -- 队列还有待发数据，继续提交
-            stream_submit_write(s)
-        end
+        return
+    end
+    if s.wait_close and (not s.wb or s.wb:buffered() == 0) and not s.wb_in_flight then
+        close_stream(s)
     end
 end
 
 local function create_stream(newfd)
     local s = {
-        fd = newfd,
-        readbuf = "",
-        wait_read = {},
-        wait_write = {},
-        closed = false,
-        read_in_flight = 0,
+        fd           = newfd,
+        rb           = async.readbuf(kRbSize),
+        wb           = async.writebuf(kWbSize),
+        wait_read    = {},
+        wait_readline = {},
+        wait_write   = {},
+        rb_in_flight = false,
+        wb_in_flight = false,
+        closed       = false,
     }
     status[newfd] = s
+    newfd:option("nodelay", 1)
+    newfd:option("rcvbuf", 4 * 1024 * 1024)
     stream_submit_read(s)
     return create_handle(newfd)
 end
 
 local S = {}
 
-function S.listen(protocol, ...)
+function S.bind(protocol, ...)
     local fd, err = socket.create(protocol)
     if not fd then
         return nil, err
     end
-    local ok, err = fd:bind(...)
+    asfd:associate(fd)
+    local ok
+    ok, err = fd:bind(...)
     if not ok then
+        fd:close()
         return nil, err
     end
     ok, err = fd:listen()
     if not ok then
+        fd:close()
         return nil, err
     end
     local s = {
@@ -191,16 +206,14 @@ function S.connect(protocol, host, port)
     if not fd then
         return nil, err
     end
-    local reqid = alloc_reqid()
-    local token = {}
-    pending[reqid] = { type = "connect", token = token }
-    local ok, cerr = asfd:submit_connect(fd, host, port, reqid)
+    asfd:associate(fd)
+    local wait_token = {}
+    local ok, cerr = asfd:submit_connect(fd, host, port, wait_token)
     if not ok then
-        pending[reqid] = nil
         fd:close()
         return nil, cerr
     end
-    local result = ltask.wait(token)
+    local result = ltask.wait(wait_token)
     if not result then
         fd:close()
         return nil, "connect failed"
@@ -208,15 +221,13 @@ function S.connect(protocol, host, port)
     return create_stream(fd)
 end
 
-function S.accept(h)
+function S.listen(h)
     local fd = assert(handle[h], "Invalid fd.")
     local s = status[fd]
     assert(s.is_listener, "Not a listener.")
-    local reqid = alloc_reqid()
-    local token = {}
-    pending[reqid] = { type = "accept", token = token }
-    asfd:submit_accept(fd, reqid)
-    local newfd = ltask.wait(token)
+    local wait_token = {}
+    asfd:submit_accept(fd, wait_token)
+    local newfd = ltask.wait(wait_token)
     if not newfd then
         return nil, "accept failed"
     end
@@ -231,100 +242,85 @@ end
 function S.send(h, data)
     local fd = assert(handle[h], "Invalid fd.")
     local s = status[fd]
-    if not s.wait_write then
-        error "Write not allowed."
-        return
-    end
-    if s.closed then
+    if s.closed or not s.wb then
         return
     end
     if data == "" then
-        return 0
+        return true
     end
-    local token = { data }
-    local was_empty = #s.wait_write == 0
-    s.wait_write[#s.wait_write + 1] = token
-    if was_empty then
+    local full = s.wb:write(data)
+    if not s.wb_in_flight then
         stream_submit_write(s)
     end
-    return ltask.wait(token)
+    if full then
+        local token = {}
+        s.wait_write[#s.wait_write + 1] = token
+        ltask.wait(token)
+    end
+    return true
 end
 
 function S.recv(h, n)
     local fd = assert(handle[h], "Invalid fd.")
     local s = status[fd]
-    if not s.readbuf then
+    if not s.rb then
         error "Read not allowed."
         return
     end
-    -- 已关闭时从缓冲区返回剩余数据
-    if s.closed then
-        if not n then
-            if s.readbuf == "" then
-                return
+
+    -- readbuf 的容量是 kRbSize，且 rb:read(n) 在缓冲里不足 n 字节时返回 nil（不是短读）。
+    -- 于是 n > kRbSize 时它永远返回 nil，挂进 wait_read 等"攒够 n 字节"的等待者也就永远
+    -- 不会被唤醒 —— 死锁。HTTP 拉 MB 级响应体时正是这样：recvbody 会一次要 content-length
+    -- 那么多字节。超过缓冲容量时分段取。
+    if n and n > kRbSize then
+        local parts, got = {}, 0
+        while got < n do
+            local seg = S.recv(h, math.min(n - got, kRbSize))
+            if not seg then
+                return nil
             end
-            local ret = s.readbuf
-            s.readbuf = ""
-            return ret
-        else
-            if n > #s.readbuf then
-                return
-            end
-            local ret = s.readbuf:sub(1, n)
-            s.readbuf = s.readbuf:sub(n + 1)
-            return ret
+            parts[#parts + 1] = seg
+            got = got + #seg
         end
+        return table.concat(parts)
     end
-    local sz = #s.readbuf
-    if not n then
-        if sz == 0 then
-            local token = {}
-            s.wait_read[#s.wait_read + 1] = token
-            stream_submit_read(s)
-            return ltask.wait(token)
-        end
-        local ret = s.readbuf
-        s.readbuf = ""
+
+    local data = s.rb:read(n)
+    if data then
         stream_submit_read(s)
-        return ret
-    else
-        if n <= sz then
-            local ret = s.readbuf:sub(1, n)
-            s.readbuf = s.readbuf:sub(n + 1)
-            stream_submit_read(s)
-            return ret
-        else
-            if n <= kReadBufSize then
-                local token = { n }
-                s.wait_read[#s.wait_read + 1] = token
-                stream_submit_read(s)
-                return ltask.wait(token)
-            end
-            -- 大块读取，分批等待
-            local retval = s.readbuf
-            s.readbuf = ""
-            stream_submit_read(s)
-            for _ = 1, (n - sz) // kReadBufSize do
-                local token = { kReadBufSize }
-                s.wait_read[#s.wait_read + 1] = token
-                local r = ltask.wait(token)
-                if not r then
-                    return
-                end
-                retval = retval .. r
-            end
-            local rem = (n - sz) % kReadBufSize
-            if rem > 0 then
-                local token = { rem }
-                s.wait_read[#s.wait_read + 1] = token
-                local r = ltask.wait(token)
-                if not r then
-                    return
-                end
-                retval = retval .. r
-            end
-            return retval
-        end
+        return data
+    end
+    if s.closed then
+        return
+    end
+    local token = { n }
+    s.wait_read[#s.wait_read + 1] = token
+    stream_submit_read(s)
+    return ltask.wait(token)
+end
+
+function S.readline(h, sep)
+    sep = sep or "\r\n"
+    local fd = assert(handle[h], "Invalid fd.")
+    local s = status[fd]
+    if not s.rb then
+        error "Read not allowed."
+        return
+    end
+    local raw = s.rb:readline(sep)
+    if raw then
+        stream_submit_read(s)
+        return raw:sub(1, #raw - #sep)
+    end
+    if s.closed then
+        return
+    end
+    local token = { sep }
+    s.wait_readline[#s.wait_readline + 1] = token
+    stream_submit_read(s)
+    local result = ltask.wait(token)
+    if result then
+        return result:sub(1, #result - #sep)
     end
 end
 
@@ -333,8 +329,7 @@ function S.close(h)
     if fd then
         local s = status[fd]
         if not s.closed then
-            if s.wait_write and #s.wait_write > 0 then
-                -- 有未完成的写操作，等写完再关
+            if s.wb and (s.wb:buffered() > 0 or s.wb_in_flight) then
                 local token = {}
                 if s.wait_close then
                     s.wait_close[#s.wait_close + 1] = token
@@ -364,7 +359,7 @@ local fd_mt = {}
 fd_mt.__index = fd_mt
 
 function fd_mt:accept(...)
-    local fd, err = ltask.call("accept", self.fd, ...)
+    local fd, err = ltask.call("listen", self.fd, ...)
     if not fd then
         return nil, err
     end
@@ -389,55 +384,54 @@ end
 
 local net = {}
 
-local function process_completions(iter)
-    for reqid, st, data, errcode in iter do
-        local p = pending[reqid]
-        if not p then
-            goto continue
+local function handle_event(op, udata, st, data)
+    if op == OP_READ then
+        stream_on_read(udata, st == SUCCESS and data or nil)
+    elseif op == OP_WRITE then
+        if st == SUCCESS then
+            stream_on_write(udata)
+        else
+            close_stream(udata)
         end
-        pending[reqid] = nil
-        if p.type == "read" then
-            local s = p.s
-            if st == SUCCESS then
-                stream_on_read(s, data)
-            else
-                stream_on_read(s, nil)
-            end
-        elseif p.type == "write" then
-            local s = p.s
-            if st == SUCCESS then
-                stream_on_write(s, data)
-            else
-                if s.wait_write and #s.wait_write > 0 then
-                    local token = table.remove(s.wait_write, 1)
-                    ltask.interrupt(token, "Write error.")
-                end
-                close_stream(s)
-            end
-        elseif p.type == "accept" then
-            ltask.wakeup(p.token, st == SUCCESS and data or nil)
-        elseif p.type == "connect" then
-            ltask.wakeup(p.token, st == SUCCESS and true or nil)
-        end
-        ::continue::
+    elseif op == OP_ACCEPT then
+        ltask.wakeup(udata, st == SUCCESS and data or nil)
+    elseif op == OP_CONNECT then
+        ltask.wakeup(udata, st == SUCCESS and true or nil)
     end
 end
 
-function net.wait(timeout)
-    -- 阻塞等待第一批 completion
-    process_completions(asfd:wait(timeout))
-    -- 然后在调度器和 poll 之间紧密循环，直到两者都空
+-- 处理所有就绪的消息/唤醒队列与 I/O 完成事件，直到没有立即工作
+local function pump()
     while true do
-        local busy = ltask.schedule()
-        process_completions(asfd:poll())
-        if not busy then
+        local progress = false
+        while ltask.has_pending() do
+            ltask.schedule()
+            progress = true
+        end
+        for op, udata, st, data in asfd:poll() do
+            handle_event(op, udata, st, data)
+            progress = true
+        end
+        if not progress then
             break
         end
     end
 end
 
+function net.wait(timeout)
+    pump()
+    if ltask.has_pending() then
+        return
+    end
+    -- 阻塞等待下一批 I/O 完成事件（或超时）
+    for op, udata, st, data in asfd:wait(timeout) do
+        handle_event(op, udata, st, data)
+    end
+    pump()
+end
+
 function net.listen(...)
-    local fd, err = ltask.call("listen", ...)
+    local fd, err = ltask.call("bind", ...)
     if not fd then
         return nil, err
     end

@@ -67,10 +67,15 @@ function sockethelper.readfunc(fd, pre)
 end
 
 function sockethelper.readall(fd)
-    while not fd:is_closed() do
-        net.yield()
+    local result = {}
+    while true do
+        local ret = fd:recv()
+        if ret then
+            result[#result + 1] = ret
+        else
+            return table.concat(result)
+        end
     end
-    return fd:recv() or ""
 end
 
 function sockethelper.writefunc(fd)

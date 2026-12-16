@@ -12,12 +12,27 @@ function tlshelper.init_requestfunc(fd, tls_ctx)
         writefunc(ds1)
         while not tls_ctx:finished() do
             local ds2 = readfunc()
-            local ds3 = tls_ctx:handshake(ds2)
+            local ok, ds3 = pcall(tls_ctx.handshake, tls_ctx, ds2)
+            if not ok then
+                -- 握手失败，检查是否收到了明文数据（防火墙劫持等）
+                -- TLS record 第一字节是 content type，合法值：
+                --   20 = change_cipher_spec
+                --   21 = alert
+                --   22 = handshake（ServerHello）
+                --   23 = application_data
+                -- 不在此范围说明服务端返回的是明文（HTTP/HTML 等）
+                local first = ds2:byte(1)
+                if not first or first < 20 or first > 23 then
+                    local rest = socket.readall(fd)
+                    error("TLS handshake failed: server returned plain text:\n" .. ds2 .. rest)
+                end
+                error(ds3)  -- 真正的 TLS 错误，继续向上抛
+            end
             if ds3 then
                 writefunc(ds3)
-            end
         end
     end
+end
 end
 
 

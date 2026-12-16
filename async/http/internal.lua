@@ -178,10 +178,10 @@ function M.request(interface, method, host, url, recvheader, header, content)
 			header.Host = host
 		end
 		for k, v in pairs(header) do
-			header_content = string.format("%s%s:%s\r\n", header_content, k, v)
+			header_content = string.format("%s%s: %s\r\n", header_content, k, v)
 		end
 	else
-		header_content = string.format("host:%s\r\n", host)
+		header_content = string.format("host: %s\r\n", host)
 	end
 
 	if content then
@@ -194,7 +194,13 @@ function M.request(interface, method, host, url, recvheader, header, content)
 		write(data)
 		write(content)
 	else
-		local request_header = string.format("%s %s HTTP/1.1\r\n%sContent-length:0\r\n\r\n", method, url, header_content)
+		local no_body_method = method == "GET" or method == "HEAD"
+		local request_header
+		if no_body_method then
+			request_header = string.format("%s %s HTTP/1.1\r\n%s\r\n", method, url, header_content)
+		else
+			request_header = string.format("%s %s HTTP/1.1\r\n%sContent-length:0\r\n\r\n", method, url, header_content)
+		end
 		write(request_header)
 	end
 
@@ -213,6 +219,60 @@ function M.request(interface, method, host, url, recvheader, header, content)
 		error("Invalid HTTP response header")
 	end
 	return code, body, header
+end
+
+-- 流式发送请求体，支持大文件上传
+-- 使用 Content-Length 标识请求体大小，通过多次 write 分块发送数据
+-- 返回 writer 对象，调用 writer:write(chunk) 逐块写入，调用 writer:finish() 结束并获取响应
+function M.request_stream_body(interface, method, host, url, recvheader, header, content_length)
+	assert(content_length, "content_length is required for stream body")
+	local read = interface.read
+	local write = interface.write
+	local header_content = ""
+	if header then
+		if not header.Host then
+			header.Host = host
+		end
+		for k, v in pairs(header) do
+			header_content = string.format("%s%s: %s\r\n", header_content, k, v)
+		end
+	else
+		header_content = string.format("host: %s\r\n", host)
+	end
+
+	local request_header = string.format("%s %s HTTP/1.1\r\n%sContent-length:%d\r\n\r\n", method, url, header_content, content_length)
+	write(request_header)
+
+	local writer = {}
+
+	-- 写入一个数据块（直接写入原始数据，由 Content-Length 标识边界）
+	function writer:write(chunk)
+		if not chunk or #chunk == 0 then
+			return
+		end
+		write(chunk)
+	end
+
+	-- 所有数据写完后，读取响应
+	function writer:finish()
+		local tmpline = {}
+		local body = M.recvheader(read, tmpline, "")
+		if not body then
+			error("Recv header failed")
+		end
+
+		local statusline = tmpline[1]
+		local code, info = statusline:match "HTTP/[%d%.]+%s+([%d]+)%s+(.*)$"
+		code = assert(tonumber(code))
+
+		local resp_header = M.parseheader(tmpline, 2, recvheader or {})
+		if not resp_header then
+			error("Invalid HTTP response header")
+		end
+		return code, body, resp_header
+	end
+
+	return writer
 end
 
 function M.response(interface, code, body, header)
@@ -249,6 +309,39 @@ function stream:padding()
 	return self._reading(self), self
 end
 
+-- 按行读取：内部维护缓冲区，从 stream 中逐块读取数据并按 \r\n 或 \n 分隔逐行返回
+-- 返回一行内容（不含换行符），流结束时返回 nil
+function stream:readline()
+	local buffer = self._linebuf or ""
+	while true do
+		-- 在缓冲区中查找行结束符
+		local s, e = buffer:find("\r?\n")
+		if s then
+			local line <const> = buffer:sub(1, s - 1)
+			self._linebuf = buffer:sub(e + 1)
+			return line
+		end
+
+		-- 缓冲区中没有完整行，从 stream 读取更多数据
+		if self._lineeof then
+			-- 流已结束，返回缓冲区中剩余的内容（如果有）
+			if #buffer > 0 then
+				self._linebuf = ""
+				return buffer
+			end
+			return nil
+		end
+
+		local chunk <const> = self._reading(self)
+		if not chunk or chunk == "" then
+			self._lineeof = true
+			-- 继续循环，处理缓冲区中可能剩余的数据
+		else
+			buffer = buffer .. chunk
+		end
+	end
+end
+
 stream.__close = stream.close
 stream.__call = stream.padding
 
@@ -258,11 +351,13 @@ local function stream_nobody(stream)
 	return ""
 end
 
+local READ_CHUNK <const> = 128 * 1024
+
 local function stream_length(length)
 	return function(stream)
 		local body = stream._body
 		if body == nil then
-			local ret, padding = stream._interface.read()
+			local ret, padding = stream._interface.read(math.min(length, READ_CHUNK))
 			if not ret then
 				-- disconnected
 				body = padding

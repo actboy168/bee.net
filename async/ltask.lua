@@ -122,6 +122,10 @@ function task.dispatch(h)
     end
 end
 
+function task.has_pending()
+    return #message_queue > 0 or #wakeup_queue > 0
+end
+
 function task.schedule()
     if #message_queue ~= 0 then
         local s = table.remove(message_queue, 1)
